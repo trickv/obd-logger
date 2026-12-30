@@ -89,6 +89,34 @@ if [ -n "$latest_csv" ]; then
     post_sensor "obd_total_drives" "obd total drives" "$drive_count"
 fi
 
+# --- Diagnostic trouble codes ---
+
+# Use the last check where the ECU actually answered. With the ignition off,
+# obd-logger logs dtc_status_failed plus an empty code list, which does not
+# mean the codes cleared. Reading backwards, dtc_codes comes just before its
+# dtc_status. grep -a because power loss can leave NUL bytes in the log.
+events_log="$HOME/log/events.jsonl"
+if [ -f "$events_log" ]; then
+    dtc_events=$(tac "$events_log" | grep -a '"event": "dtc_' \
+        | grep -a -m1 -B1 '"event": "dtc_status"' || true)
+    dtc=$(echo "$dtc_events" | jq -cs '
+        (map(select(.event == "dtc_status"))[0] // empty) as $s
+        | (map(select(.event == "dtc_codes"))[0].codes // []) as $c
+        | {mil: (if $s.mil then "on" else "off" end), count: $s.dtc_count,
+           codes: (if ($c | length) > 0 then ([$c[].code] | sort | join(", "))
+                   elif $s.dtc_count == 0 then "none" else "unknown" end),
+           attrs: {codes: $c, checked_at: $s.ts}}' 2>/dev/null || true)
+    if [ -n "$dtc" ]; then
+        dtc_attrs=", $(echo "$dtc" | jq -c '.attrs' | sed 's/^{//; s/}$//')"
+        post_sensor "obd_check_engine" "obd check engine light" \
+            "$(echo "$dtc" | jq -r .mil)" "$dtc_attrs"
+        post_sensor "obd_dtc_count" "obd trouble code count" \
+            "$(echo "$dtc" | jq -r .count)" "$dtc_attrs"
+        post_sensor "obd_dtc_codes" "obd trouble codes" \
+            "$(echo "$dtc" | jq -r .codes)" "$dtc_attrs"
+    fi
+fi
+
 # Minutes since last sync-data run (check log dir mtime or sync marker)
 sync_log="$HOME/log/last-sync"
 if [ -f "$sync_log" ]; then
