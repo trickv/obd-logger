@@ -91,8 +91,11 @@ off and back on 30 seconds later.
 
 - **Sensor CSV** (`obd-YYYYMMDD-HHMMSS.csv`) — one file per drive with RPM,
   speed, coolant temp, engine load, throttle, intake temp, MAF, timing advance,
-  fuel level, run time, barometric pressure, ELM voltage, PiSugar battery
-- **Event log** (`events.jsonl`) — structured operational events for debugging
+  fuel level, run time, barometric pressure, ELM voltage, PiSugar battery,
+  plus fuel system diagnostics the car supports (fuel trims for both banks,
+  EVAP purge, fuel pressure, measured and commanded air/fuel ratio)
+- **Event log** (`events.jsonl`) — structured operational events for debugging,
+  including pending trouble codes and the freeze frame stored with a code
 - **DTC log** (`dtc.log`) — diagnostic trouble codes (check engine light codes)
 
 ## Grafana

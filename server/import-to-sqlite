@@ -37,6 +37,15 @@ ONE_SHOT = "--once" in flags
 
 DEBOUNCE_SECONDS = 30
 
+# Fuel system diagnostics; only filled in for cars that support them.
+DIAGNOSTIC_COLUMNS = [
+    "short_fuel_trim_2_pct", "long_fuel_trim_2_pct", "evap_purge_pct",
+    "evap_vapor_pressure_pa", "fuel_pressure_kpa", "fuel_rail_pressure_kpa",
+    "fuel_rail_pressure_abs_kpa", "commanded_lambda", "o2_s1_lambda",
+    "o2_s3_lambda", "o2_s5_lambda", "o2_s1_lambda_alt",
+    "o2_s3_lambda_alt", "o2_s5_lambda_alt", "intake_pressure_kpa",
+]
+
 NUMERIC_COLUMNS = [
     "rpm", "speed_kmh", "coolant_temp_c", "engine_load_pct",
     "throttle_pct", "intake_temp_c", "maf_gps", "timing_advance_deg",
@@ -47,7 +56,7 @@ NUMERIC_COLUMNS = [
     "oil_temp_c", "control_module_voltage", "distance_since_dtc_clear_km",
     "elm_voltage", "mpg", "pisugar_battery_pct",
     "poll_time_ms", "sensors_collected", "error_count",
-]
+] + DIAGNOSTIC_COLUMNS
 
 
 def init_db(db):
@@ -108,11 +117,15 @@ def init_db(db):
                 "ambient_air_temp_c",
                 "catalyst_temp_b1s1_c", "catalyst_temp_b2s1_c",
                 "oil_temp_c", "control_module_voltage",
-                "distance_since_dtc_clear_km"):
+                "distance_since_dtc_clear_km", *DIAGNOSTIC_COLUMNS):
         try:
             db.execute(f"ALTER TABLE readings ADD COLUMN {col} REAL")
         except sqlite3.OperationalError:
             pass
+    try:
+        db.execute("ALTER TABLE readings ADD COLUMN fuel_status TEXT")
+    except sqlite3.OperationalError:
+        pass
     # Index for Grafana device filtering
     try:
         db.execute("CREATE INDEX IF NOT EXISTS idx_readings_bt_mac ON readings(bt_mac)")
@@ -221,14 +234,16 @@ def import_csv(db, csv_path):
                       "hostname": hostname, "wifi_mac": wifi_mac}
 
             for col in NUMERIC_COLUMNS:
-                raw = row.get(col, "")
-                if raw == "":
+                raw = row.get(col)
+                if not raw:
                     values[col] = None
                 else:
                     try:
                         values[col] = float(raw)
                     except ValueError:
                         values[col] = None
+
+            values["fuel_status"] = row.get("fuel_status") or None
 
             # pisugar_charging: "True"/"False"/""  -> 1/0/NULL
             charging = row.get("pisugar_charging", "")

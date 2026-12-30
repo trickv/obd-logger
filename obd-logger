@@ -12,7 +12,24 @@ import traceback
 from datetime import datetime
 
 import obd
+from obd import ECU, OBDCommand
 from pisugar import PiSugar3
+
+
+def decode_lambda(messages):
+    """Measured air/fuel ratio relative to stoichiometric (>1 is lean).
+
+    python-OBD only decodes the voltage/current half of the wideband O2 PIDs.
+    """
+    d = messages[0].data[2:]
+    return round((d[0] * 256 + d[1]) * 2 / 65536, 4)
+
+
+def lambda_command(sensor, base_pid):
+    pid = base_pid + sensor - 1
+    return OBDCommand(f"O2_S{sensor}_LAMBDA_{pid:02X}", f"O2 sensor {sensor} lambda",
+                      f"01{pid:02X}".encode(), 6, decode_lambda, ECU.ENGINE, True)
+
 
 # ECU sensors — these only return data when the ignition is on.
 # Used for car-on/off detection.
@@ -31,6 +48,24 @@ ECU_SENSORS = [
     (obd.commands.FUEL_RATE, "fuel_rate_lph"),
     (obd.commands.SHORT_FUEL_TRIM_1, "short_fuel_trim_1_pct"),
     (obd.commands.LONG_FUEL_TRIM_1, "long_fuel_trim_1_pct"),
+    (obd.commands.SHORT_FUEL_TRIM_2, "short_fuel_trim_2_pct"),
+    (obd.commands.LONG_FUEL_TRIM_2, "long_fuel_trim_2_pct"),
+    (obd.commands.FUEL_STATUS, "fuel_status"),
+    (obd.commands.EVAPORATIVE_PURGE, "evap_purge_pct"),
+    (obd.commands.EVAP_VAPOR_PRESSURE, "evap_vapor_pressure_pa"),
+    (obd.commands.FUEL_PRESSURE, "fuel_pressure_kpa"),
+    (obd.commands.FUEL_RAIL_PRESSURE_DIRECT, "fuel_rail_pressure_kpa"),
+    (obd.commands.FUEL_RAIL_PRESSURE_ABS, "fuel_rail_pressure_abs_kpa"),
+    (obd.commands.COMMANDED_EQUIV_RATIO, "commanded_lambda"),
+    # Bank 2's upstream sensor is number 3 or 5 depending on the ECU's layout.
+    # Cars report lambda on PIDs 24-2B, 34-3B, or both.
+    (lambda_command(1, 0x24), "o2_s1_lambda"),
+    (lambda_command(3, 0x24), "o2_s3_lambda"),
+    (lambda_command(5, 0x24), "o2_s5_lambda"),
+    (lambda_command(1, 0x34), "o2_s1_lambda_alt"),
+    (lambda_command(3, 0x34), "o2_s3_lambda_alt"),
+    (lambda_command(5, 0x34), "o2_s5_lambda_alt"),
+    (obd.commands.INTAKE_PRESSURE, "intake_pressure_kpa"),
     (obd.commands.AMBIANT_AIR_TEMP, "ambient_air_temp_c"),
     (obd.commands.CATALYST_TEMP_B1S1, "catalyst_temp_b1s1_c"),
     (obd.commands.CATALYST_TEMP_B2S1, "catalyst_temp_b2s1_c"),
@@ -108,6 +143,43 @@ def log_event(event, **kwargs):
         f.write(line + "\n")
 
 
+def sensor_value(value):
+    """Convert a python-OBD value to something that fits in a CSV cell."""
+    if isinstance(value, tuple):  # fuel_status: one entry per fuel system
+        return "; ".join(v for v in value if v)
+    return value.magnitude if hasattr(value, "magnitude") else value
+
+
+def freeze_frame_command(cmd):
+    """Build the mode 02 (freeze frame 0) version of a mode 01 command.
+
+    python-OBD's own mode 02 commands leave out the frame number, which CAN
+    ECUs require. The reply echoes it after the PID, so drop it to decode.
+    """
+    def decode(messages):
+        for m in messages:
+            m.data = m.data[:2] + m.data[3:]
+        return cmd.decode(messages)
+
+    return OBDCommand(f"FREEZE_{cmd.name}", f"Freeze frame: {cmd.desc}",
+                      b"02" + cmd.command[2:] + b"00", cmd.bytes + 1, decode, cmd.ecu)
+
+
+def log_freeze_frame(connection):
+    """Log the sensor snapshot the ECU stored when the trouble code was set."""
+    values = {}
+    for cmd, col in ECU_SENSORS:
+        if cmd not in connection.supported_commands:
+            continue
+        try:
+            resp = connection.query(freeze_frame_command(cmd), force=True)
+            if not resp.is_null():
+                values[col] = sensor_value(resp.value)
+        except Exception as e:
+            print(f"freeze frame {col} failed: {e}")
+    log_event("dtc_freeze_frame_data", values=values)
+
+
 DTC_CHECK_INTERVAL = 300  # re-check DTCs every 5 minutes
 
 
@@ -137,6 +209,12 @@ def check_dtcs(connection):
         log_event("dtc_codes", codes=codes)
     else:
         log_event("dtc_codes", codes=[])
+
+    # Pending codes: seen recently, but not confirmed enough to light the lamp
+    pending_resp = connection.query(obd.commands.GET_CURRENT_DTC)
+    if not pending_resp.is_null():
+        log_event("dtc_pending", codes=[{"code": code, "desc": desc}
+                                        for code, desc in pending_resp.value or []])
 
     freeze_resp = connection.query(obd.commands.FREEZE_DTC)
     if not freeze_resp.is_null() and freeze_resp.value:
@@ -212,7 +290,9 @@ try:
     log_event("sensor_support", total_supported=len(supported), sensors=sensor_support)
 
     # Check DTCs on connect
-    check_dtcs(connection)
+    _, dtc_count = check_dtcs(connection)
+    if dtc_count:
+        log_freeze_frame(connection)
 
     if status == obd.OBDStatus.OBD_CONNECTED:
         log_event("ignition_off")
@@ -276,8 +356,7 @@ try:
             try:
                 response = connection.query(cmd)
                 if not response.is_null():
-                    val = response.value
-                    row[col] = val.magnitude if hasattr(val, 'magnitude') else val
+                    row[col] = sensor_value(response.value)
                     ecu_got_data = True
                     sensors_collected += 1
             except Exception:
@@ -288,8 +367,7 @@ try:
             try:
                 response = connection.query(cmd)
                 if not response.is_null():
-                    val = response.value
-                    row[col] = val.magnitude if hasattr(val, 'magnitude') else val
+                    row[col] = sensor_value(response.value)
                     sensors_collected += 1
             except Exception:
                 error_count += 1
